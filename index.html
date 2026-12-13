@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NEON PS2 — Emulador Web</title>
+<link rel="icon" href="data:,">
+<meta name="description" content="Emulador de PlayStation 2 no navegador, com seleção de ISO e controles adaptados para celular.">
+<style>
+  :root { color-scheme: dark; --fg: #eef0f6; --muted: #9aa1b2; --line: rgba(255,255,255,.14); }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #07080b; color: var(--fg);
+    font: 14px 'Inter', 'Segoe UI', Roboto, 'Noto Sans', Arial, sans-serif; }
+  /* Emulator output: hidden but still rendering and focusable (it is copied onto the TV). */
+  /* Its pixel size follows the emulator output (upscaling); the layout size stays put. */
+  #outputCanvas { position: fixed; left: 0; top: 0; width: 640px; height: 480px; opacity: .01; z-index: -1; pointer-events: none; }
+  #stage { position: fixed; inset: 0; }
+  #library { position: fixed; inset: 0; z-index: 2;
+    background: linear-gradient(to bottom, rgba(5,6,9,.55), rgba(5,6,9,.25) 40%, rgba(5,6,9,.8)); }
+  #library[hidden] { display: none; }
+  #hud { position: fixed; z-index: 3; left: 16px; right: 16px; bottom: 16px; display: flex; flex-wrap: wrap; gap: 8px;
+    align-items: center; justify-content: center; transition: opacity .4s; }
+  #hud[hidden] { display: none; }
+  #hud.idle { opacity: 0; }
+  #hud button { font: inherit; color: var(--fg); background: rgba(12,14,20,.72); border: 1px solid var(--line);
+    border-radius: 999px; padding: 9px 16px; min-height: 40px; cursor: pointer; backdrop-filter: blur(8px); }
+  #hud button:hover { background: rgba(40,48,70,.8); }
+  #hud button:disabled, #hud button[aria-disabled="true"] { opacity: .45; cursor: default; }
+  #hud button:focus-visible { outline: 2px solid #5aa9ff; outline-offset: 2px; }
+  #fps, #msg { font: 12px ui-monospace, monospace; color: var(--muted); padding: 0 6px; }
+  #msg { position: fixed; z-index: 3; left: 16px; right: 16px; top: 16px; text-align: center; font-size: 14px; color: var(--fg); }
+  #msg.err { color: #ff8a8a; }
+  #keys { width: 100%; text-align: center; color: var(--muted); font-size: 12px; }
+  @media (max-width: 600px) { #keys { display: none; } }
+
+  /* Touch controls: shown only on touch devices while a game is running. */
+  #touch-controls { position:fixed; z-index:4; left:0; right:0; bottom:max(10px, env(safe-area-inset-bottom));
+    display:flex; align-items:flex-end; justify-content:space-between; gap:8px; padding:0 12px;
+    pointer-events:none; user-select:none; -webkit-user-select:none; }
+  #touch-controls[hidden] { display:none; }
+  .touch-cluster { display:flex; flex-direction:column; align-items:center; gap:7px; pointer-events:auto; }
+  .touch-row { display:flex; gap:6px; }
+  .touch-grid { display:grid; grid-template-columns:repeat(3,42px); grid-template-rows:repeat(3,42px); gap:4px; }
+  .touch-btn { width:42px; height:42px; padding:0; border:1px solid rgba(220,235,255,.35); border-radius:12px;
+    background:rgba(20,32,53,.78); color:#fff; font:700 15px system-ui,sans-serif; backdrop-filter:blur(5px);
+    touch-action:none; -webkit-tap-highlight-color:transparent; }
+  .touch-btn:active,.touch-btn.pressed { background:rgba(65,130,230,.9); border-color:#a8d0ff; }
+  .touch-face { display:grid; grid-template-columns:repeat(2,48px); grid-template-rows:repeat(2,48px); gap:7px; }
+  .touch-face .touch-btn { width:48px; height:48px; border-radius:50%; }
+  .touch-center { display:flex; gap:7px; align-self:flex-end; padding-bottom:5px; }
+  .touch-center .touch-btn { width:54px; height:34px; font-size:11px; border-radius:10px; }
+  @media (pointer:fine) { #touch-controls { display:none !important; } }
+  @media (max-width:390px) {
+    .touch-grid { grid-template-columns:repeat(3,36px); grid-template-rows:repeat(3,36px); }
+    .touch-btn { width:36px; height:36px; font-size:13px; }
+    .touch-face { grid-template-columns:repeat(2,42px); grid-template-rows:repeat(2,42px); gap:5px; }
+    .touch-face .touch-btn { width:42px; height:42px; }
+    .touch-center .touch-btn { width:46px; }
+  }
+
+</style>
+<script type="importmap">{"imports":{"three":"/vendor/three.module.js","three/addons/":"/vendor/addons/"}}</script>
+</head>
+<body>
+<canvas id="outputCanvas" width="640" height="480" tabindex="-1" aria-label="Tela do jogo"></canvas>
+<div id="stage"></div>
+<div id="library"></div>
+<p id="msg" role="status" aria-live="polite"></p>
+<div id="hud" hidden>
+  <button type="button" id="b-lib">Trocar jogo</button>
+  <button type="button" id="b-save" title="Salva o ponto atual deste jogo (F5)">Salvar</button>
+  <button type="button" id="b-load" title="Volta para o último ponto salvo (F8)">Carregar</button>
+  <button type="button" id="b-fs">Tela cheia</button>
+  <button type="button" id="b-crt" aria-pressed="true">Efeito CRT: ligado</button>
+  <button type="button" id="b-set" aria-haspopup="dialog">Configurações</button>
+  <span id="fps"></span>
+  <p id="keys"></p>
+</div>
+<div id="touch-controls" hidden aria-label="Controles virtuais do PlayStation 2">
+  <div class="touch-cluster">
+    <div class="touch-row">
+      <button class="touch-btn" type="button" data-code="Digit1" aria-label="L1">L1</button>
+      <button class="touch-btn" type="button" data-code="Digit2" aria-label="L2">L2</button>
+    </div>
+    <div class="touch-grid" aria-label="Direcional">
+      <span></span><button class="touch-btn" type="button" data-code="KeyT" aria-label="Cima">▲</button><span></span>
+      <button class="touch-btn" type="button" data-code="KeyF" aria-label="Esquerda">◀</button><span class="touch-btn" style="display:grid;place-items:center;opacity:.45">✚</span><button class="touch-btn" type="button" data-code="KeyH" aria-label="Direita">▶</button>
+      <span></span><button class="touch-btn" type="button" data-code="KeyG" aria-label="Baixo">▼</button><span></span>
+    </div>
+  </div>
+  <div class="touch-center">
+    <button class="touch-btn" type="button" data-code="Backspace" aria-label="Select">SELECT</button>
+    <button class="touch-btn" type="button" data-code="Enter" aria-label="Start">START</button>
+  </div>
+  <div class="touch-cluster">
+    <div class="touch-row">
+      <button class="touch-btn" type="button" data-code="Digit8" aria-label="R1">R1</button>
+      <button class="touch-btn" type="button" data-code="Digit9" aria-label="R2">R2</button>
+    </div>
+    <div class="touch-face" aria-label="Botões de ação">
+      <button class="touch-btn" type="button" data-code="KeyS" aria-label="Triângulo">△</button>
+      <button class="touch-btn" type="button" data-code="KeyX" aria-label="Círculo">○</button>
+      <button class="touch-btn" type="button" data-code="KeyA" aria-label="Quadrado">□</button>
+      <button class="touch-btn" type="button" data-code="KeyZ" aria-label="Xis">×</button>
+    </div>
+  </div>
+</div>
+<script type="module">
+  import * as emu from "./js/emulator.js";
+  import { createConsoleScene } from "./js/console-scene.js";
+  import { createCrtTv } from "./js/crt-tv.js";
+  import { createLibraryUI, renderDiscLabel, listServerGames } from "./js/library.js";
+  import { createSettings, keyHint } from "./js/settings.js";
+  import { detectHardware, pickDefaults, createAdaptive } from "./js/perf.js";
+  import { startBootIntro } from "./js/boot-intro.js";
+
+  const $ = (id) => document.getElementById(id);
+  const msg = (text, err = false) => { $("msg").textContent = text; $("msg").className = err ? "err" : ""; };
+
+  // On-screen controller. It emits the same keyboard codes configured by settings.js.
+  // Pointer tracking supports simultaneous touches and releases keys when the tab is hidden.
+  const touchControls = $("touch-controls");
+  const touchKeys = new Map();
+  const keyInfo = {
+    KeyT:["t",84], KeyG:["g",71], KeyF:["f",70], KeyH:["h",72],
+    KeyZ:["z",90], KeyX:["x",88], KeyA:["a",65], KeyS:["s",83],
+    Enter:["Enter",13], Backspace:["Backspace",8],
+    Digit1:["1",49], Digit2:["2",50], Digit8:["8",56], Digit9:["9",57],
+    ArrowUp:["ArrowUp",38], ArrowDown:["ArrowDown",40], ArrowLeft:["ArrowLeft",37], ArrowRight:["ArrowRight",39]
+  };
+  function sendTouchKey(code, type) {
+    const [key, keyCode] = keyInfo[code] || [code, 0];
+    $("outputCanvas").dispatchEvent(new KeyboardEvent(type, {
+      key, code, keyCode, which:keyCode, bubbles:true, cancelable:true
+    }));
+  }
+  function releaseTouchKeys() {
+    for (const [code, pointers] of touchKeys) if (pointers.size) sendTouchKey(code, "keyup");
+    touchKeys.clear();
+    touchControls?.querySelectorAll(".pressed").forEach((b) => b.classList.remove("pressed"));
+  }
+  touchControls?.querySelectorAll("[data-code]").forEach((button) => {
+    const code = button.dataset.code;
+    button.addEventListener("contextmenu", (e) => e.preventDefault());
+    button.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      button.setPointerCapture?.(e.pointerId);
+      let pointers = touchKeys.get(code);
+      if (!pointers) touchKeys.set(code, pointers = new Set());
+      if (!pointers.size) sendTouchKey(code, "keydown");
+      pointers.add(e.pointerId);
+      button.classList.add("pressed");
+    });
+    const release = (e) => {
+      const pointers = touchKeys.get(code);
+      if (!pointers || !pointers.delete(e.pointerId)) return;
+      if (!pointers.size) { sendTouchKey(code, "keyup"); touchKeys.delete(code); button.classList.remove("pressed"); }
+    };
+    button.addEventListener("pointerup", release);
+    button.addEventListener("pointercancel", release);
+    button.addEventListener("lostpointercapture", release);
+  });
+  document.addEventListener("visibilitychange", () => { if (document.hidden) releaseTouchKeys(); });
+
+  // Measured CPU (~0.1 s): starting settings, see js/perf.js.
+  const hw = await detectHardware();
+  const auto = pickDefaults(hw);
+  console.log("Desempenho medido:", JSON.stringify(hw), JSON.stringify(auto));
+  const view = createConsoleScene($("stage"));
+  let settings = null; // created right after the TV (it applies the CRT settings to it)
+  const tv = createCrtTv({ sourceCanvas: $("outputCanvas"), frameId: emu.frameId, onCrtChange: (on) => settings?.set("crt", on) });
+  view.tvAnchor.add(tv.object3d);
+  view.onFrame((dt) => tv.update(dt, view.renderer)); // runs every frame for the live TV (only the screen is redrawn)
+
+  function syncHud(s) {
+    $("b-crt").setAttribute("aria-pressed", String(s.crt));
+    $("b-crt").textContent = `Efeito CRT: ${s.crt ? "ligado" : "desligado"}`;
+    $("keys").textContent = keyHint(s);
+  }
+  settings = createSettings({
+    tv, getModule: emu.getModule, autoDefaults: auto, perfInfo,
+    onChange: (s, name) => {
+      syncHud(s);
+      if (name === "perfAuto") applyPerf();
+      if (name === "perfAdapt") { if (s.perfAdapt && !$("hud").hidden) adaptive.start(); else adaptive.stop(); }
+      if (name === "resFactor") adaptive.forget("res"); // the player's choice replaces the adaptive one
+    },
+    onClose: () => { if (!$("hud").hidden) $("outputCanvas").focus(); }, // keys go back to the game
+  });
+  syncHud(settings.settings);
+
+  // ---- performance: profile defaults + adaptive quality while playing ----
+  const perfOn = () => settings.settings.perfAuto;
+  let crtStep = false; // adaptive step: cheap CRT shader
+  const applyTvQuality = () => tv.setQuality({ cheap: crtStep, maxPixelRatio: 2 });
+  function applyPerf() {
+    applyTvQuality();
+    const mod = emu.getModule();
+    mod?.setVu1Threaded?.(perfOn() ? auto.mtvu : true);
+    mod?.setAudioBufferMs?.(perfOn() ? auto.audioMs : 100);
+  }
+  const adaptive = createAdaptive({
+    getModule: emu.getModule, limiterOn: emu.limiterActive, cores: hw.cores, frames: emu.frameId,
+    canStep: (step) => step === "crt" ? settings.settings.crt
+      : step === "res" ? settings.effective("resFactor") > 1 && !settings.settings.touched.resFactor
+      : !!emu.getModule()?.setFrameSkip,
+    apply(step, on) {
+      console.info(`Desempenho: ${step} ${on ? "reduzido" : "restaurado"}`);
+      if (step === "crt") { crtStep = on; applyTvQuality(); }
+      else if (step === "res") settings.override("resFactor", on ? 1 : undefined);
+      else emu.getModule()?.setFrameSkip(on ? 1 : 0);
+    },
+    onStatus: (text) => settings.setPerfStatus(text && `Agora: ${text}.`),
+  });
+  function perfInfo() {
+    return [
+      ["Processador (medido)", `velocidade ${Math.round(hw.score * 100)}% da referência, ${hw.cores} núcleos rodando juntos`],
+      ["VU1", perfOn() && !auto.mtvu ? "na thread principal (poucos núcleos)" : "em thread própria"],
+      ["Som", `${perfOn() ? auto.audioMs : 100} ms de folga`],
+    ];
+  }
+  applyTvQuality();
+
+  // Load the emulator in the background while the user browses the shelf.
+  const emuReady = emu.init();
+  emuReady.then(() => { settings.applyEmulator(); applyPerf(); }, (e) => msg("Não foi possível iniciar o emulador: " + e.message, true));
+
+  let fpsTimer = 0, busy = false;
+
+  const library = createLibraryUI($("library"), { onPlay: play, onSettings: () => settings.open() });
+
+  async function play(game, file) {
+    if (busy) return;
+    busy = true;
+    let intro = null; // PS2 boot intro on the TV while the game boots (hides the black boot screen)
+    try {
+      library.hide();
+      $("library").hidden = true;
+      msg("");
+      // Boot while the disc and TV animations play (sound held until the game is on the TV). With the
+      // PS2 intro the game also waits at its first picture until the intro is over.
+      let shown;
+      const onTv = new Promise((r) => (shown = r));
+      const booted = emuReady.then(() => emu.boot(file, { quietUntil: onTv, holdUntil: settings.settings.intro ? onTv : null }));
+      booted.catch(() => {}); // handled below
+      await view.insertDisc({ id: game.id, title: game.title, color: game.palette?.accent ?? "#5aa9ff", labelCanvas: renderDiscLabel(game) });
+      tv.setSignal(false);
+      if (settings.settings.intro) intro = startBootIntro({ view, tv, disc: file, sourceCanvas: $("outputCanvas"), frameId: emu.frameId,
+        volume: () => (settings.settings.muted ? 0 : settings.settings.volume) });
+      await Promise.all([tv.setPower(true), view.focusTv()]);
+      await booted;
+      await intro?.done;
+      tv.setSignal(true);
+      shown();
+      showHud();
+    } catch (e) {
+      intro?.cancel();
+      console.error(e);
+      msg(`Falha ao iniciar ${game.title}: ${e.message}`, true);
+      await backToLibrary();
+    } finally {
+      busy = false;
+    }
+  }
+
+  // Going back pauses the emulator (CPU and audio idle); booting another game resets it.
+  async function backToLibrary() {
+    emu.pause();
+    adaptive.stop();
+    $("hud").hidden = true;
+    touchControls.hidden = true;
+    releaseTouchKeys();
+    clearInterval(fpsTimer);
+    if (tv.isFullscreen()) await tv.exitFullscreen();
+    tv.setSignal(false);
+    await Promise.all([tv.setPower(false), view.focusConsole()]);
+    await view.ejectDisc();
+    $("library").hidden = false;
+    library.show();
+    await library.refresh();
+  }
+
+  function showHud() {
+    $("hud").hidden = false;
+    touchControls.hidden = false;
+    // aria-disabled, not disabled: a click without a save still reaches quickState and shows why
+    emu.hasSavedState().then((has) => $("b-load").setAttribute("aria-disabled", String(!has)));
+    emu.takeFrames();
+    clearInterval(fpsTimer);
+    fpsTimer = setInterval(() => { $("fps").textContent = `${emu.takeFrames()} FPS`; }, 1000);
+    if (settings.settings.perfAdapt) adaptive.start();
+    $("outputCanvas").focus();
+  }
+
+  $("b-lib").addEventListener("click", () => { if (!busy) { busy = true; backToLibrary().finally(() => (busy = false)); } });
+  $("b-fs").addEventListener("click", async () => {
+    await tv.enterFullscreen();
+    try { await screen.orientation?.lock?.("landscape"); } catch { /* browser may not expose orientation lock */ }
+  });
+
+  addEventListener("ps2-disc-error", (e) => msg(`Erro ao ler o disco: ${e.detail?.message ?? e.detail}`, true));
+
+  async function quickState(save) {
+    if (busy) return;
+    busy = true;
+    msg(save ? "Salvando…" : "Carregando…");
+    try {
+      await (save ? emu.saveState() : emu.loadState());
+      msg(save ? "Estado salvo." : "Estado carregado.");
+      $("b-load").setAttribute("aria-disabled", "false");
+      setTimeout(() => msg(""), 2500);
+    } catch (e) {
+      msg(e.message, true);
+    } finally {
+      busy = false;
+      $("outputCanvas").focus();
+    }
+  }
+  $("b-save").addEventListener("click", () => quickState(true));
+  $("b-load").addEventListener("click", () => quickState(false));
+  addEventListener("keydown", (e) => {
+    if ($("hud").hidden || e.repeat || settings.isOpen()) return;
+    if (e.key === "F5") { e.preventDefault(); quickState(true); }
+    else if (e.key === "F8") { e.preventDefault(); quickState(false); }
+  }, true);
+  $("b-crt").addEventListener("click", () => settings.set("crt", !settings.settings.crt));
+  $("b-set").addEventListener("click", () => settings.open());
+
+  // Fade the HUD out while playing; any mouse movement brings it back.
+  let idleTimer = 0;
+  addEventListener("pointermove", () => {
+    $("hud").classList.remove("idle");
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => $("hud").classList.add("idle"), 3000);
+  });
+  // Dev/measurement only (notes/site-perf.md): ?play=<file in games/>[&state=<OPFS file at the root, as bench.html>]
+  // boots that game through the normal play path, then loads the state; window.__site exposes the page parts.
+  const dev = new URLSearchParams(location.search);
+  if (dev.get("play")) {
+    window.__site = { emu, view, tv, settings, adaptive };
+    const g = (await listServerGames()).find((x) => x.file.name === dev.get("play"));
+    if (!g) msg(`?play: ${dev.get("play")} não está em games/`, true);
+    else {
+      await play(g.game, g.file);
+      if (dev.get("state")) await emu.loadState(await (await navigator.storage.getDirectory()).getFileHandle(dev.get("state")))
+        .then(() => msg("dev: estado carregado"), (e) => msg(`dev: ${e.message}`, true));
+    }
+  }
+</script>
+</body>
+</html>
